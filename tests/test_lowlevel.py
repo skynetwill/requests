@@ -277,6 +277,8 @@ def test_digestauth_only_on_4xx():
     (
         'Basic realm="my-digest-service"',
         'Basic realm="foo, digest bar"',
+        'Basic realm="my digest realm"',
+        'Bearer realm="digest"',
         'Digest realm="only-realm"',
         'Digest nonce="only-nonce"',
     ),
@@ -299,6 +301,52 @@ def test_digestauth_ignores_non_digest_and_malformed_challenges(www_authenticate
     assert result is resp
     assert result.status_code == 401
     assert "Authorization" not in result.request.headers
+
+
+class _FakeDigestConnection:
+    def send(self, prep, **kwargs):
+        retried = requests.Response()
+        retried.status_code = 200
+        retried.request = prep
+        retried._content = b""
+        retried._content_consumed = True
+        return retried
+
+
+def _digest_401_retry(www_authenticate):
+    auth = requests.auth.HTTPDigestAuth("user", "pass")
+    req = requests.Request("GET", "http://example.com/", auth=auth).prepare()
+
+    resp = requests.Response()
+    resp.status_code = 401
+    resp.headers["WWW-Authenticate"] = www_authenticate
+    resp.request = req
+    resp._content = b""
+    resp._content_consumed = True
+    resp.connection = _FakeDigestConnection()
+    return auth.handle_401(resp)
+
+
+@pytest.mark.parametrize(
+    "www_authenticate",
+    (
+        'Basic realm="foo", Digest realm="bar", nonce="123"',
+        'Digest realm="bar", nonce="123", Basic realm="foo"',
+    ),
+)
+def test_digestauth_retries_multi_challenge_headers(www_authenticate):
+    """Ensure Digest auth still runs when Digest is not the first challenge.
+
+    urllib3 joins repeated WWW-Authenticate headers with ', ', so a server
+    that offers Basic and Digest can produce this combined value.
+    """
+    result = _digest_401_retry(www_authenticate)
+    assert result.status_code == 200
+    assert result.history[0].status_code == 401
+    authorization = result.request.headers["Authorization"]
+    assert authorization.startswith("Digest ")
+    assert 'realm="bar"' in authorization
+    assert 'nonce="123"' in authorization
 
 
 _schemes_by_var_prefix = [

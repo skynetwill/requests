@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import hashlib
 import os
-import re
 import threading
 import time
 import warnings
@@ -29,6 +28,95 @@ if TYPE_CHECKING:
 
 CONTENT_TYPE_FORM_URLENCODED: Final = "application/x-www-form-urlencoded"
 CONTENT_TYPE_MULTI_PART: Final = "multipart/form-data"
+_HTTP_OWS: Final = " \t"
+
+
+def _skip_http_ows(value: str, index: int) -> int:
+    length = len(value)
+    while index < length and value[index] in _HTTP_OWS:
+        index += 1
+    return index
+
+
+def _read_http_token(value: str, index: int) -> tuple[str, int]:
+    start = index
+    length = len(value)
+    while index < length and value[index] not in ' \t,="':
+        index += 1
+    return value[start:index], index
+
+
+def _skip_quoted_string(value: str, index: int) -> int:
+    """Advance past a quoted-string that starts at ``index``."""
+    length = len(value)
+    index += 1
+    while index < length:
+        char = value[index]
+        if char == "\\" and index + 1 < length:
+            index += 2
+            continue
+        if char == '"':
+            return index + 1
+        index += 1
+    return length
+
+
+def _is_auth_param_at(value: str, index: int) -> bool:
+    token, next_index = _read_http_token(value, index)
+    if not token:
+        return False
+    next_index = _skip_http_ows(value, next_index)
+    return next_index < len(value) and value[next_index] == "="
+
+
+def _digest_challenge_params(www_authenticate: str) -> str | None:
+    """Return Digest challenge parameters from a ``WWW-Authenticate`` value.
+
+    ``urllib3`` joins repeated ``WWW-Authenticate`` headers with ``", "``, and
+    RFC 9110 allows several challenges in one field. Challenge schemes are
+    recognized only outside quoted-strings so values such as
+    ``Basic realm="my digest realm"`` are ignored.
+    """
+    index = 0
+    length = len(www_authenticate)
+
+    while index < length:
+        index = _skip_http_ows(www_authenticate, index)
+        if index >= length:
+            break
+        if www_authenticate[index] == ",":
+            index += 1
+            continue
+
+        scheme, next_index = _read_http_token(www_authenticate, index)
+        if not scheme:
+            if www_authenticate[index] == '"':
+                index = _skip_quoted_string(www_authenticate, index)
+            else:
+                index += 1
+            continue
+        index = _skip_http_ows(www_authenticate, next_index)
+
+        params_start = index
+        while index < length:
+            char = www_authenticate[index]
+            if char == '"':
+                index = _skip_quoted_string(www_authenticate, index)
+                continue
+            if char == ",":
+                look = _skip_http_ows(www_authenticate, index + 1)
+                if look >= length or not _is_auth_param_at(www_authenticate, look):
+                    break
+            index += 1
+
+        if scheme.lower() == "digest":
+            return www_authenticate[params_start:index].strip().rstrip(",").strip()
+
+        index = _skip_http_ows(www_authenticate, index)
+        if index < length and www_authenticate[index] == ",":
+            index += 1
+
+    return None
 
 
 def _basic_auth_str(username: bytes | str, password: bytes | str) -> str:
@@ -290,9 +378,9 @@ class HTTPDigestAuth(AuthBase):
                 seek(self._thread_local.pos)
         s_auth = r.headers.get("www-authenticate", "")
 
-        digest_scheme = re.match(r"\s*digest\s+", s_auth, flags=re.IGNORECASE)
-        if digest_scheme and self._thread_local.num_401_calls < 2:
-            chal = parse_dict_header(s_auth[digest_scheme.end() :])
+        digest_params = _digest_challenge_params(s_auth)
+        if digest_params is not None and self._thread_local.num_401_calls < 2:
+            chal = parse_dict_header(digest_params)
             if chal.get("realm") is not None and chal.get("nonce") is not None:
                 self._thread_local.num_401_calls += 1
                 self._thread_local.chal = chal
