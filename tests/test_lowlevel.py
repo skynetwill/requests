@@ -272,6 +272,35 @@ def test_digestauth_only_on_4xx():
         close_server.set()
 
 
+@pytest.mark.parametrize(
+    "www_authenticate",
+    (
+        'Basic realm="my-digest-service"',
+        'Basic realm="foo, digest bar"',
+        'Digest realm="only-realm"',
+        'Digest nonce="only-nonce"',
+    ),
+)
+def test_digestauth_ignores_non_digest_and_malformed_challenges(www_authenticate):
+    """Ensure handle_401 ignores non-Digest headers containing 'digest' and
+    malformed Digest challenges missing required fields without raising.
+    """
+    auth = requests.auth.HTTPDigestAuth("user", "pass")
+    req = requests.Request("GET", "http://example.com/", auth=auth).prepare()
+
+    resp = requests.Response()
+    resp.status_code = 401
+    resp.headers["WWW-Authenticate"] = www_authenticate
+    resp.request = req
+    resp._content = b""
+    resp._content_consumed = True
+
+    result = auth.handle_401(resp)
+    assert result is resp
+    assert result.status_code == 401
+    assert "Authorization" not in result.request.headers
+
+
 _schemes_by_var_prefix = [
     ('http', ['http']),
     ('https', ['https']),
